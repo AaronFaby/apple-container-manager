@@ -2,7 +2,7 @@
 
 `acm` is a single bash script that runs several [OpenClaw](https://github.com/AaronFaby/openclaw-docker-image) gateways on one Mac using [Apple's `container` CLI](https://github.com/apple/container). It is the Apple-container counterpart of [ocm](https://github.com/AaronFaby/openclaw-docker-manager). Same workflow, same volume layout, no Docker.
 
-Each managed container is a small Linux VM. `acm` keeps a private env file for it, four named volumes for its data, and a published host port for the gateway. Upgrades replace the VM and keep the volumes.
+Each managed container is a small Linux VM. `acm` keeps a private env file for it, four named volumes for its data, and a published host port for the gateway. Upgrades replace the VM, migrate OpenClaw state when the image changed, and keep the volumes.
 
 The script is the whole program. There is no daemon of its own and no package install step.
 
@@ -13,7 +13,7 @@ The script is the whole program. There is no daemon of its own and no package in
 - Per-container environment variables, including a generated gateway token
 - Automatic host-port assignment that skips ports already in use
 - Logs, status, an interactive shell, and one-off commands
-- Image pull and upgrade of one container or all of them
+- Image pull and upgrade of one container or all of them, including SQLite and plugin migration when the image changed
 
 ## Requirements
 
@@ -21,7 +21,7 @@ The script is the whole program. There is no daemon of its own and no package in
 - macOS 26 or later (what `container` supports)
 - The [`container`](https://github.com/apple/container) CLI on `PATH`. Homebrew is the usual install: `brew install container`
 - Bash 3.2 or newer (the bash that ships with macOS is enough)
-- `jq` or `python3` if you want IP address and start time in `acm status`. Name, port, and state still print without either
+- `jq` or `python3` for the IP address and start time in `acm status`, and so `acm upgrade` can skip state migration when the image did not change. Without either, name, port, and state still print, and upgrade runs doctor and the plugin update every time
 
 `acm` does not start the `container` services for you. `container system start` can ask for an administrator password and install a kernel. Run it yourself once per login:
 
@@ -288,10 +288,24 @@ acm upgrade --all [--tag TAG]
 
 Pulls the image first. With `--tag`, that tag is written into each selected env file (the `ACM_TAG=` line is added back if it was deleted).
 
+For a container that has been started before, `acm` then compares that VM's image digest with the image just pulled. When they differ, or when `ACM_MIGRATED_IMAGE` in the env file names a different digest, it removes the VM and boots a one-shot container on the new image. That one-shot runs, in order:
+
+```bash
+node openclaw.mjs doctor --fix --non-interactive --yes
+node openclaw.mjs plugins update --all
+node openclaw.mjs doctor --fix --non-interactive --yes
+```
+
+The first doctor migrates on-volume SQLite and config so the new image can start. The plugin update refreshes tracked npm and ClawHub plugins. The second doctor applies plugin recovery that a package update leaves until the swap finishes. A container that has never been started is not migrated. When the volume was already prepared for this image, the one-shot is skipped.
+
+`ACM_MIGRATED_IMAGE` records the digest after a successful migration. Like every other `ACM_` line, it is not passed into the VM. Without `jq` or `python3`, the digest cannot be read, so upgrade runs this migration every time.
+
 Then:
 
-- A container that was `running` is recreated and started on the new image.
-- A container that was stopped, or never started, keeps the new tag and stays down. The next `acm start` uses it.
+- A container that was `running` is started on the new image.
+- A container that was stopped, or never started, keeps the new tag and stays down. The next `acm start` uses it. A stopped container is still migrated when its image changed, so that later start is not the first time the new image sees the old database.
+
+If doctor or the plugin update fails, that container stays stopped and `upgrade` exits. Volumes are kept. Fix the reported error and run `acm upgrade <name>` again.
 
 `--all` cannot be combined with names. Upgrade refuses to run when there is nothing to upgrade.
 
@@ -336,12 +350,12 @@ ACM_VOLUME_AUTH_SIZE=1g
 | `ACM_DEFAULT_TAG` | Tag for new containers, and for `acm pull` when you omit one. |
 | `ACM_PORT_START` | First host port auto-assignment will consider. |
 | `ACM_CONTAINER_PREFIX` | Prefix for container ids and volume names. |
-| `ACM_MEMORY` | `--memory` for every VM this tool starts. A number plus an optional `K`, `M`, `G`, `T`, or `P` suffix. |
+| `ACM_MEMORY` | `--memory` for VMs this tool starts, unless that container's env file sets its own `ACM_MEMORY`. A number plus an optional `K`, `M`, `G`, `T`, or `P` suffix. |
 | `ACM_CPUS` | `--cpus`. A positive integer. |
 | `ACM_GATEWAY_BIND` | Passed as `openclaw gateway --bind`. Default `lan`. |
 | `ACM_VOLUME_*_SIZE` | Cap passed to `container volume create -s` the first time that volume is created. Changing it later does not resize an existing volume. |
 
-`container` itself defaults a new VM to 1 GiB and 4 CPUs, and a new volume to a 512 GiB cap. The memory and volume values above are there because those defaults are a poor fit for OpenClaw. Memory and CPU in `acm.conf` apply the next time a VM is created (`start` of a stopped container recreates it). They do not resize a VM that is already running until you restart it.
+`container` itself defaults a new VM to 1 GiB and 4 CPUs, and a new volume to a 512 GiB cap. The memory and volume values above are there because those defaults are a poor fit for OpenClaw. Memory and CPU apply the next time a VM is created (`start` of a stopped container recreates it). They do not resize a VM that is already running until you restart it.
 
 `ACM_GATEWAY_BIND=lan` is required for the published port to work. The image command listens on loopback unless told otherwise, and `container`'s port publishing reaches the VM's non-loopback address.
 
@@ -351,6 +365,9 @@ ACM_VOLUME_AUTH_SIZE=1g
 # --- ACM internal (do not remove) ---
 ACM_PORT=18789
 ACM_TAG=latest
+# Written by acm upgrade after a successful migration. Safe to delete.
+# ACM_MIGRATED_IMAGE=
+# ACM_MEMORY=8g
 
 # --- Gateway auth (auto-generated) ---
 OPENCLAW_GATEWAY_TOKEN=...
@@ -366,7 +383,7 @@ Lines that are blank, start with `#`, or start with `ACM_` are not passed into t
 
 Do not quote values. `--env-file` does not unquote, so `ANTHROPIC_API_KEY="sk-ant-..."` would send the quote marks as part of the key. `acm env` strips one surrounding pair of double or single quotes after you save. A lone quote, or mismatched quotes, is left as-is.
 
-`ACM_PORT` and `ACM_TAG` are required for normal operation. If `ACM_PORT` is missing, start refuses and tells you to put it back. If `ACM_TAG` is missing, the container uses `ACM_DEFAULT_TAG`.
+`ACM_PORT` and `ACM_TAG` are required for normal operation. If `ACM_PORT` is missing, start refuses and tells you to put it back. If `ACM_TAG` is missing, the container uses `ACM_DEFAULT_TAG`. `ACM_MEMORY`, when set, overrides `acm.conf` for this container only. Leave it unset to use the shared default. `ACM_MIGRATED_IMAGE` is the image digest whose OpenClaw state was last prepared by `acm upgrade`. Deleting that line makes the next upgrade run doctor and the plugin update again.
 
 These files hold secrets. They are mode `0600`, and `containers/*.env` is gitignored.
 
@@ -408,7 +425,7 @@ acm pull
 acm upgrade --all
 ```
 
-`pull` only downloads. `upgrade` downloads, then recreates VMs that were running. Stopped containers pick up the new tag on the next start.
+`pull` only downloads. `upgrade` downloads, migrates OpenClaw state when the image changed, then recreates VMs that were running. Stopped containers pick up the new tag on the next start. Their state is migrated during upgrade when the image changed, so the next start is not the first boot of a new image against an old database.
 
 Pin one container without moving the others:
 
@@ -477,6 +494,14 @@ Run `acm env` and save. It strips one surrounding pair. Or edit the file so the 
 **Status has no IP**
 
 Install `jq` or `python3`. The address is also `container inspect acm-<name>` under `status.networks[].ipv4Address`.
+
+**`OpenClaw state migration failed`**
+
+`acm upgrade` left that container stopped and kept its volumes. The doctor or plugin-update output above the error is the cause. Fix that, then run `acm upgrade <name>` again. Deleting `ACM_MIGRATED_IMAGE` is not required: it is written only after the migration succeeds.
+
+**Upgrade always runs doctor**
+
+Install `jq` or `python3`. Without one of them, `acm` cannot read the image digest, so it migrates on every upgrade.
 
 ## Security
 

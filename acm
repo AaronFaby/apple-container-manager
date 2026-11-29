@@ -348,6 +348,17 @@ _effective_tag() {
     echo "${tag:-$ACM_DEFAULT_TAG}"
 }
 
+# Per-container ACM_MEMORY overrides acm.conf. Absent means the global value.
+# The line is stripped before --env-file, so it never enters the guest.
+_effective_memory() {
+    local name="$1"
+    local memory=""
+    if [ -f "$ACM_DIR/containers/${name}.env" ]; then
+        memory=$(grep -E '^ACM_MEMORY=' "$ACM_DIR/containers/${name}.env" 2>/dev/null | cut -d= -f2 | tr -d '[:space:]' || true)
+    fi
+    echo "${memory:-$ACM_MEMORY}"
+}
+
 # ---- Filtered env file ----
 _filtered_env_file() {
     local name="$1"
@@ -403,14 +414,103 @@ _ensure_image() {
     container image pull "$image" || _die "Failed to pull image '$image'."
 }
 
+# sha256 digest, or the bare 64-hex id Apple stores on image inspect.
+# Returns 1 when the value is missing or not a digest.
+_normalize_digest() {
+    local d="${1:-}"
+    d=${d#sha256:}
+    d=$(printf '%s' "$d" | tr '[:upper:]' '[:lower:]')
+    if [[ "$d" =~ ^[0-9a-f]{64}$ ]]; then
+        printf '%s\n' "$d"
+        return 0
+    fi
+    return 1
+}
+
+# $2 is "image" (container image inspect) or "container" (container inspect).
+# jq and python3 only. The sed fallback cannot tell the index digest from a
+# layer digest, so the caller treats "unreadable" as "migration needed".
+_parse_digest() {
+    local json="$1" kind="$2" tool digest
+    tool=$(_json_tool)
+    case "$tool" in
+        jq)
+            if [ "$kind" = "image" ]; then
+                digest=$(printf '%s' "$json" | jq -r '(if type == "array" then .[0] else . end) | .configuration.descriptor.digest // .id // empty') || return 1
+            else
+                digest=$(printf '%s' "$json" | jq -r '(if type == "array" then .[0] else . end) | .configuration.image.descriptor.digest // empty') || return 1
+            fi
+            ;;
+        python3)
+            digest=$(printf '%s' "$json" | python3 -c '
+import json, sys
+kind = sys.argv[1]
+raw = sys.stdin.read().strip()
+if not raw:
+    raise SystemExit(1)
+data = json.loads(raw)
+c = data[0] if isinstance(data, list) else data
+if kind == "image":
+    desc = ((c.get("configuration") or {}).get("descriptor") or {})
+    value = desc.get("digest") or c.get("id") or ""
+else:
+    image = ((c.get("configuration") or {}).get("image") or {})
+    value = ((image.get("descriptor") or {}).get("digest")) or ""
+sys.stdout.write(value)
+' "$kind") || return 1
+            ;;
+        *)
+            return 1
+            ;;
+    esac
+    _normalize_digest "$digest"
+}
+
+_image_digest_of() {
+    local image="$1" json
+    json=$(container image inspect "$image" 2>/dev/null) || return 1
+    _parse_digest "$json" image
+}
+
+_container_image_digest() {
+    local name="$1" cname json
+    cname="$(_container_name "$name")"
+    json=$(container inspect "$cname" 2>/dev/null) || return 1
+    _parse_digest "$json" container
+}
+
+# Digest of the image whose state was last migrated. Empty when unset.
+_read_migrated_image() {
+    local name="$1" value
+    value=$(grep -E '^ACM_MIGRATED_IMAGE=' "$ACM_DIR/containers/${name}.env" 2>/dev/null | head -n 1 | cut -d= -f2- | tr -d '[:space:]' || true)
+    [ -n "$value" ] || return 1
+    _normalize_digest "$value"
+}
+
+_record_migrated_image() {
+    local name="$1" digest="$2" env_file tmp
+    [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || _die "Refusing to record an invalid image digest for '$name'."
+    env_file="$ACM_DIR/containers/${name}.env"
+    tmp=$(mktemp)
+    _TMP_FILES+=("$tmp")
+    sed "s|^ACM_MIGRATED_IMAGE=.*|ACM_MIGRATED_IMAGE=${digest}|" "$env_file" > "$tmp"
+    if ! grep -qE '^ACM_MIGRATED_IMAGE=' "$tmp"; then
+        printf 'ACM_MIGRATED_IMAGE=%s\n' "$digest" >> "$tmp"
+    fi
+    mv "$tmp" "$env_file"
+    chmod 600 "$env_file"
+}
+
 # ---- container run ----
 _container_run() {
     local name="$1"
-    local cname tag port env_file image
+    local cname tag port env_file image memory
     cname="$(_container_name "$name")"
     tag="$(_effective_tag "$name")"
     port=$(_get_port "$name")
     [ -n "$port" ] || _die "ACM_PORT is missing from ${name}.env — re-add it (e.g. ACM_PORT=$(_next_available_port))."
+    memory=$(_effective_memory "$name")
+    _validate_size "ACM_MEMORY" "$memory"
     _validate_runtime_config
     env_file="$(_filtered_env_file "$name")"
     image="$(_image_ref "$tag")"
@@ -424,7 +524,7 @@ _container_run() {
         --name "$cname" \
         --user node \
         --cpus "$ACM_CPUS" \
-        --memory "$ACM_MEMORY" \
+        --memory "$memory" \
         -p "${port}:${CONTAINER_PORT}" \
         -v "$(_volume_name "$name" home):/home/node" \
         -v "$(_volume_name "$name" config):/home/node/.openclaw" \
@@ -839,23 +939,64 @@ cmd_upgrade() {
             chmod 600 "$env_file"
         fi
 
-        local state
+        local state old_digest migrated target_digest
         state=$(_container_state "$name")
-
+        old_digest=""
+        migrated=false
         if [ "$state" != "absent" ]; then
+            old_digest=$(_container_image_digest "$name") || old_digest=""
             _remove_container "$name"
         fi
 
-        local effective
+        local effective image
         effective=$(_effective_tag "$name")
+        image="$(_image_ref "$effective")"
+
+        # Migrate only when this volume has not already been prepared for the
+        # image we are about to boot. A never-started container has no state.
+        if [ "$state" != "absent" ]; then
+            target_digest=$(_image_digest_of "$image") || target_digest=""
+            local recorded=""
+            recorded=$(_read_migrated_image "$name") || recorded=""
+            local needs=false
+            if [ -z "$target_digest" ]; then
+                needs=true
+            elif [ -n "$recorded" ]; then
+                [ "$recorded" != "$target_digest" ] && needs=true
+            elif [ -z "$old_digest" ] || [ "$old_digest" != "$target_digest" ]; then
+                needs=true
+            fi
+            if [ "$needs" = true ]; then
+                _migrate_openclaw_state "$name"
+                migrated=true
+                if [ -z "$target_digest" ]; then
+                    target_digest=$(_image_digest_of "$image") || target_digest=""
+                fi
+                if [ -n "$target_digest" ]; then
+                    _record_migrated_image "$name" "$target_digest"
+                else
+                    _warn "Could not record the migrated image for '$name'. The next upgrade will run doctor again."
+                fi
+            else
+                _info "OpenClaw state for '$name' already matches this image. Skipping doctor and plugin update."
+            fi
+        fi
 
         # Only start containers that were running — don't bring up ones the
         # user deliberately stopped (or never started).
         if [ "$state" = "running" ]; then
             _container_run "$name"
-            _success "Upgraded '$name' to ${ACM_IMAGE}:${effective}"
+            if [ "$migrated" = true ]; then
+                _success "Upgraded '$name' to ${ACM_IMAGE}:${effective} and migrated OpenClaw state."
+            else
+                _success "Upgraded '$name' to ${ACM_IMAGE}:${effective}"
+            fi
         else
-            _success "Upgraded '$name' to ${ACM_IMAGE}:${effective} (left stopped — start with '${SCRIPT_NAME} start $name')"
+            if [ "$migrated" = true ]; then
+                _success "Upgraded '$name' to ${ACM_IMAGE}:${effective} and migrated OpenClaw state (left stopped — start with '${SCRIPT_NAME} start $name')"
+            else
+                _success "Upgraded '$name' to ${ACM_IMAGE}:${effective} (left stopped — start with '${SCRIPT_NAME} start $name')"
+            fi
         fi
     done
 }
@@ -901,10 +1042,12 @@ cmd_logs() {
 _container_run_interactive() {
     local name="$1"
     shift
-    local tag image env_file
+    local tag image env_file memory
     tag="$(_effective_tag "$name")"
     image="$(_image_ref "$tag")"
     env_file="$(_filtered_env_file "$name")"
+    memory=$(_effective_memory "$name")
+    _validate_size "ACM_MEMORY" "$memory"
     _validate_runtime_config
     _ensure_image "$image"
 
@@ -913,7 +1056,7 @@ _container_run_interactive() {
     container run -it --rm \
         --user node \
         --cpus "$ACM_CPUS" \
-        --memory "$ACM_MEMORY" \
+        --memory "$memory" \
         -v "$(_volume_name "$name" home):/home/node" \
         -v "$(_volume_name "$name" config):/home/node/.openclaw" \
         -v "$(_volume_name "$name" workspace):/home/node/.openclaw/workspace" \
@@ -921,6 +1064,48 @@ _container_run_interactive() {
         --env-file "$env_file" \
         "$image" \
         "$@"
+}
+
+# Attached, no TTY. Used for doctor and plugin update, which must not prompt.
+_container_run_oneshot() {
+    local name="$1"
+    shift
+    local tag image env_file memory
+    tag="$(_effective_tag "$name")"
+    image="$(_image_ref "$tag")"
+    env_file="$(_filtered_env_file "$name")"
+    memory=$(_effective_memory "$name")
+    _validate_size "ACM_MEMORY" "$memory"
+    _validate_runtime_config
+    _ensure_image "$image"
+    _ensure_volumes "$name"
+
+    container run --rm \
+        --user node \
+        --cpus "$ACM_CPUS" \
+        --memory "$memory" \
+        -v "$(_volume_name "$name" home):/home/node" \
+        -v "$(_volume_name "$name" config):/home/node/.openclaw" \
+        -v "$(_volume_name "$name" workspace):/home/node/.openclaw/workspace" \
+        -v "$(_volume_name "$name" auth):/home/node/.config/openclaw" \
+        --env-file "$env_file" \
+        "$image" \
+        "$@"
+}
+
+# Doctor first so SQLite matches the new image before plugins update runs.
+# Doctor again because a plugin package update defers leftover plugin recovery.
+_migrate_openclaw_state() {
+    local name="$1"
+    _info "Migrating OpenClaw state for '$name' (doctor, then plugins update)..."
+    if ! _container_run_oneshot "$name" \
+        sh -c 'set -eu
+node openclaw.mjs doctor --fix --non-interactive --yes
+node openclaw.mjs plugins update --all
+node openclaw.mjs doctor --fix --non-interactive --yes'; then
+        _die "OpenClaw state migration failed for '$name'. It was left stopped. Volumes were kept. Fix the error above, then run '${SCRIPT_NAME} upgrade $name' again."
+    fi
+    _success "OpenClaw state migrated for '$name'."
 }
 
 cmd_setup() {
@@ -1068,7 +1253,9 @@ cmd_status() {
     printf "  ${BOLD}ID:${RESET}         %s\n" "$cname"
     printf "  ${BOLD}Image:${RESET}      %s:%s\n" "$ACM_IMAGE" "$tag"
     printf "  ${BOLD}Port:${RESET}       %s → %s\n" "$port" "$CONTAINER_PORT"
-    printf "  ${BOLD}Resources:${RESET}  %s CPUs, %s memory\n" "$ACM_CPUS" "$ACM_MEMORY"
+    local memory
+    memory=$(_effective_memory "$name")
+    printf "  ${BOLD}Resources:${RESET}  %s CPUs, %s memory\n" "$ACM_CPUS" "$memory"
 
     case "$state" in
         running)  printf "  ${BOLD}Status:${RESET}     ${GREEN}running${RESET}\n" ;;
@@ -1282,8 +1469,8 @@ ${BOLD}Management:${RESET}
 
 ${BOLD}Image:${RESET}
   pull [tag]                                Pull the latest image
-  upgrade <name> [--tag TAG]                Upgrade a container to the latest image
-  upgrade --all [--tag TAG]                 Upgrade all containers
+  upgrade <name> [--tag TAG]                Upgrade a container and migrate its OpenClaw state
+  upgrade --all [--tag TAG]                 Upgrade all containers and migrate their state
 
 ${BOLD}Other:${RESET}
   help                                      Show this help
@@ -1297,7 +1484,7 @@ ${BOLD}Examples:${RESET}
   ${SCRIPT_NAME} restart main --force               Kill a wedged VM and boot it again
   ${SCRIPT_NAME} cli main                           Open a shell in the container
   ${SCRIPT_NAME} cli main configure                 Run 'openclaw configure' inside
-  ${SCRIPT_NAME} upgrade --all                      Upgrade all containers to latest
+  ${SCRIPT_NAME} upgrade --all                      Upgrade all containers and migrate OpenClaw state
 
 Apple's container CLI does not restart containers on exit or at login.
 A stopped container stays stopped until you start it again.
